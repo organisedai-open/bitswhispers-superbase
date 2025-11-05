@@ -3,29 +3,10 @@ import { Hash, Heart, MessageCircle, Utensils, GraduationCap, Monitor, Building,
 import Message from "./Message";
 import MessageInput from "./MessageInput";
 import ReplyComposer from "./ReplyComposer";
-import { getFirestoreForChannel, getAuthForChannel, verifySupportChannelIsolation } from "@/integrations/firebase/client";
-import { signInAnonymously } from "firebase/auth";
-import {
-  collection,
-  query,
-  where,
-  orderBy,
-  limit,
-  startAfter,
-  getDocs,
-  getDocsFromCache,
-  getDocsFromServer,
-  Timestamp,
-  addDoc,
-  serverTimestamp,
-  doc,
-  updateDoc,
-  increment,
-  onSnapshot,
-  startAt,
-} from "firebase/firestore";
+import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useMobileViewport } from "@/hooks/use-mobile-viewport";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 
 interface ChatMessage {
   id: string;
@@ -164,10 +145,7 @@ export default function ChatArea({ channel, username, sessionId }: ChatAreaProps
     username: string;
   } | null>(null);
   const [hasMore, setHasMore] = useState<boolean>(true); // For Load More
-  const [oldestDoc, setOldestDoc] = useState<any>(null); // Firestore doc snapshot
-  // (Temporary counter removed for production)
-  // For decoupled real-time: timestamp when we mounted/current channel
-  const liveSinceRef = useRef<Timestamp | null>(null);
+  const [oldestTimestamp, setOldestTimestamp] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messageRefs = useRef<{ [key: string]: HTMLDivElement | null }>({});
   const { toast } = useToast();
@@ -178,8 +156,9 @@ export default function ChatArea({ channel, username, sessionId }: ChatAreaProps
   const [showLoadMore, setShowLoadMore] = useState(false);
   // Prevent auto-scroll when we're prepending older messages
   const skipAutoScrollRef = useRef<boolean>(false);
-  // Track whether the next onSnapshot emission is the initial load
-  const isInitialSnapshotRef = useRef<boolean>(true);
+  // Track real-time subscription
+  const realtimeChannelRef = useRef<RealtimeChannel | null>(null);
+  const liveSinceRef = useRef<string | null>(null);
 
   // Scroll event: show Load More only when scrolled to top
   useEffect(() => {
@@ -199,117 +178,67 @@ export default function ChatArea({ channel, username, sessionId }: ChatAreaProps
 
   // Handler for Load More button
   const handleLoadMore = async () => {
-    if (!oldestDoc) {
-      if (process.env.NODE_ENV === 'development') {
-        console.warn('Load More: oldestDoc is null, cannot load more');
-      }
+    if (!oldestTimestamp) {
       return;
     }
     setIsLoading(true);
     skipAutoScrollRef.current = true;
     
-    // Get the correct Firestore and Auth instances for this channel
-    const channelDb = getFirestoreForChannel(channel);
-    const channelAuth = getAuthForChannel(channel);
-    
-    // Ensure anonymous auth is ready
-    if (!channelAuth.currentUser) {
-      await signInAnonymously(channelAuth);
-    }
-    
     try {
-      // Verify oldestDoc is a valid document snapshot
-      if (!oldestDoc || !oldestDoc.id) {
-        if (process.env.NODE_ENV === 'development') {
-          console.error('Invalid oldestDoc:', oldestDoc);
-        }
-        toast({
-          title: "Cannot load more",
-          description: "Invalid pagination state. Please refresh.",
-          variant: "destructive",
-        });
+      const { data, error } = await supabase
+        .from('messages')
+        .select('*')
+        .eq('channel', channel)
+        .lt('created_at', oldestTimestamp)
+        .order('created_at', { ascending: false })
+        .limit(25);
+
+      if (error) {
+        throw error;
+      }
+
+      if (!data || data.length === 0) {
         setHasMore(false);
         setIsLoading(false);
         skipAutoScrollRef.current = false;
         return;
       }
+
+      const items: ChatMessage[] = data.map((msg) => ({
+        id: msg.id,
+        username: msg.username,
+        content: msg.content,
+        created_at: msg.created_at,
+        reported: Boolean(msg.reported),
+        replyToMessageId: msg.reply_to_message_id || undefined,
+        replyToContent: msg.reply_to_content || undefined,
+        replyToUsername: msg.reply_to_username || undefined,
+      }));
+
+      // Reverse to prepend oldest messages first
+      items.reverse();
       
-      // Get the correct Firestore instance for this channel
-      const channelDb = getFirestoreForChannel(channel);
-      const q = query(
-        collection(channelDb, "messages"),
-        where("channel", "==", channel),
-        orderBy("created_at", "desc"),
-        startAfter(oldestDoc),
-        limit(25)
-      );
-      
-      // Try cache first for "Load More" (might have cached older messages)
-      let snap;
-      try {
-        snap = await getDocsFromCache(q);
-        // If cache returned but is empty, fetch from server
-        if (snap.docs.length === 0) {
-          snap = await getDocsFromServer(q);
-        }
-      } catch (cacheError) {
-        // Cache miss or error - fetch from server
-        snap = await getDocsFromServer(q);
-      }
-      let items = snap.docs
-        .map((d) => {
-          const data = d.data() as any;
-          let created;
-          if (data.created_at && typeof data.created_at.toDate === "function") {
-            created = data.created_at.toDate().toISOString();
-          } else if (typeof data.created_at === "string") {
-            created = new Date(data.created_at).toISOString();
-          } else {
-            created = new Date().toISOString();
-          }
-          let expireAtMs;
-          if (data.expire_at && typeof data.expire_at.toDate === "function") {
-            expireAtMs = data.expire_at.toDate().getTime();
-          } else if (typeof data.expire_at === "string") {
-            expireAtMs = new Date(data.expire_at).getTime();
-          } else {
-            expireAtMs = undefined;
-          }
-          return {
-            id: d.id,
-            username: data.username,
-            content: data.content,
-            created_at: created,
-            reported: Boolean(data.reported),
-            replyToMessageId: data.replyToMessageId || undefined,
-            replyToContent: data.replyToContent || undefined,
-            replyToUsername: data.replyToUsername || undefined,
-            docSnap: d,
-          };
-        });
-      items = items.reverse(); // so the oldest messages get prepended in the correct order
       setMessages((prev) => {
         const existingIds = new Set(prev.map((msg) => msg.id));
         return [...items.filter((msg) => !existingIds.has(msg.id)), ...prev];
       });
-      if (snap.docs.length > 0) {
-        setOldestDoc(snap.docs[snap.docs.length - 1]);
-        setHasMore(snap.docs.length === 25);
+
+      if (data.length > 0) {
+        setOldestTimestamp(data[data.length - 1].created_at);
+        setHasMore(data.length === 25);
       } else {
-        // No more messages available
         setHasMore(false);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Load More error:', err);
       toast({
         title: "Could not load more messages",
-        description: "Please try again.",
+        description: err.message || "Please try again.",
         variant: "destructive",
       });
       setHasMore(false);
     }
     setIsLoading(false);
-    // Allow auto-scroll again for future real-time updates
     skipAutoScrollRef.current = false;
   };
   const scrollToBottom = () => {
@@ -360,257 +289,124 @@ export default function ChatArea({ channel, username, sessionId }: ChatAreaProps
 
   const subscribeToMessages = async () => {
     setIsLoading(true);
-    // Get the correct Firestore and Auth instances for this channel
-    const channelDb = getFirestoreForChannel(channel);
-    const channelAuth = getAuthForChannel(channel);
     
-    // Ensure anonymous auth is ready before accessing Firestore
-    if (!channelAuth.currentUser) {
-      await signInAnonymously(channelAuth);
-    }
-    // 1) Load history once (newest 25) - cache-first strategy
-    const historyQ = query(
-      collection(channelDb, "messages"),
-      where("channel", "==", channel),
-      orderBy("created_at", "desc"),
-      limit(25)
-    );
-    
-    // Try cache first (instant, 0 reads)
-    let historySnap;
-    try {
-      historySnap = await getDocsFromCache(historyQ);
-      // If we got cached data, use it immediately
-      if (historySnap.docs.length > 0) {
-        const cachedItems = historySnap.docs
-          .map((d) => {
-            const data = d.data() as any;
-            const created = data.created_at?.toDate
-              ? data.created_at.toDate().toISOString()
-              : (typeof data.created_at === 'string' ? data.created_at : new Date().toISOString());
-            return {
-              id: d.id,
-              username: data.username,
-              content: data.content,
-              created_at: created,
-              reported: Boolean(data.reported),
-              replyToMessageId: data.replyToMessageId || undefined,
-              replyToContent: data.replyToContent || undefined,
-              replyToUsername: data.replyToUsername || undefined,
-              docSnap: d,
-            };
-          });
-        setMessages(cachedItems.reverse());
-        if (historySnap.docs.length > 0) {
-          setOldestDoc(historySnap.docs[historySnap.docs.length - 1]);
-          setHasMore(historySnap.docs.length === 25);
-        } else {
-          setOldestDoc(null);
-          setHasMore(false);
-        }
-        setIsLoading(false);
-      }
-    } catch (cacheError) {
-      // Cache miss - no cached data for this query, that's okay
-      historySnap = null;
-    }
-    
-    // Always fetch from server in background to update cache (costs reads but ensures freshness)
-    try {
-      historySnap = await getDocsFromServer(historyQ);
-      const historyItems = historySnap.docs
-        .map((d) => {
-          const data = d.data() as any;
-          const created = data.created_at?.toDate
-            ? data.created_at.toDate().toISOString()
-            : (typeof data.created_at === 'string' ? data.created_at : new Date().toISOString());
-          return {
-            id: d.id,
-            username: data.username,
-            content: data.content,
-            created_at: created,
-            reported: Boolean(data.reported),
-            replyToMessageId: data.replyToMessageId || undefined,
-            replyToContent: data.replyToContent || undefined,
-            replyToUsername: data.replyToUsername || undefined,
-            docSnap: d,
-          };
-        });
-      setMessages(historyItems.reverse());
-      if (historySnap.docs.length > 0) {
-        setOldestDoc(historySnap.docs[historySnap.docs.length - 1]);
-        setHasMore(historySnap.docs.length === 25);
-      } else {
-        setOldestDoc(null);
-        setHasMore(false);
-      }
-    } catch (serverError: any) {
-      // Only log non-network errors (network errors are common and expected)
-      if (serverError?.code !== 'unavailable' && serverError?.code !== 'deadline-exceeded') {
-        if (process.env.NODE_ENV === 'development') {
-          console.warn('Failed to fetch from server:', serverError?.message || serverError);
-        }
-      }
-      // If we already have cached data, keep showing it; otherwise show error
-      if (!historySnap || historySnap.docs.length === 0) {
-        setIsLoading(false);
-        // Only show error if it's a real problem, not just network issues
-        if (serverError?.code === 'permission-denied') {
-          toast({
-            title: "Permission denied",
-            description: "Please check your authentication.",
-            variant: "destructive",
-          });
-        }
-        return;
-      }
-    }
-    
-    // Mark the point in time we begin live listening - use the newest message's timestamp
-    // If we have messages, use the newest one's timestamp. Otherwise, use now minus 1 second
-    // to ensure we catch messages that might have been created just before we started listening
-    if (historySnap && historySnap.docs.length > 0) {
-      const newestMsg = historySnap.docs[0]; // Already sorted desc, so first is newest
-      const newestTimestamp = newestMsg.data().created_at;
-      if (newestTimestamp) {
-        // Handle Firestore Timestamp
-        if (newestTimestamp.toMillis && typeof newestTimestamp.toMillis === 'function') {
-          liveSinceRef.current = Timestamp.fromMillis(newestTimestamp.toMillis());
-        } else if (newestTimestamp instanceof Timestamp) {
-          liveSinceRef.current = newestTimestamp;
-        } else if (newestTimestamp.seconds) {
-          liveSinceRef.current = Timestamp.fromMillis(newestTimestamp.seconds * 1000);
-        } else {
-          liveSinceRef.current = Timestamp.fromMillis(Date.now() - 1000);
-        }
-      } else {
-        liveSinceRef.current = Timestamp.fromMillis(Date.now() - 1000);
-      }
-    } else {
-      liveSinceRef.current = Timestamp.fromMillis(Date.now() - 1000); // 1 second ago to catch any recent messages
+    // Unsubscribe from previous channel if exists
+    if (realtimeChannelRef.current) {
+      await supabase.removeChannel(realtimeChannelRef.current);
+      realtimeChannelRef.current = null;
     }
 
-    // 2) Live listener only for messages newer than the newest loaded message
-    // onSnapshot automatically uses cache-first when persistentLocalCache is enabled
-    if ((window as any).__bitswhisper_unsub) (window as any).__bitswhisper_unsub();
-    const liveQ = query(
-      collection(channelDb, "messages"),
-      where("channel", "==", channel),
-      orderBy("created_at", "asc"),
-      startAfter(liveSinceRef.current as Timestamp)
-    );
-    
-    // onSnapshot automatically uses cache-first when persistentLocalCache is enabled
-    const unsub = onSnapshot(
-      liveQ,
-      {
-        includeMetadataChanges: false, // Only trigger on actual data changes, not cache syncs
-      },
-      (snap) => {
-        const added = snap.docChanges().filter((c) => c.type === 'added');
-        if (added.length > 0) {
-          const newMsgs: ChatMessage[] = added.map((change) => {
-            const data = change.doc.data() as any;
-            const created = data.created_at?.toDate
-              ? data.created_at.toDate().toISOString()
-              : (typeof data.created_at === 'string' ? data.created_at : new Date().toISOString());
-            return {
-              id: change.doc.id,
-              username: data.username,
-              content: data.content,
-              created_at: created,
-              reported: Boolean(data.reported),
-              replyToMessageId: data.replyToMessageId || undefined,
-              replyToContent: data.replyToContent || undefined,
-              replyToUsername: data.replyToUsername || undefined,
-            } as ChatMessage;
-          });
-          
-          // Add new messages, filtering out any duplicates
-          setMessages((prev) => {
-            const prevIds = new Set(prev.map(m => m.id));
-            const uniqueNew = newMsgs.filter(m => !prevIds.has(m.id));
-            if (uniqueNew.length > 0) {
-              return [...prev, ...uniqueNew];
-            }
-            return prev;
-          });
-        }
-        setIsLoading(false);
-      },
-      (error: any) => {
-        // Only log non-network errors (network hiccups are common and expected)
-        // Firestore automatically retries, so we don't need to show errors for transient issues
-        if (error?.code === 'unavailable' || error?.code === 'deadline-exceeded') {
-          // Network issues - Firestore will retry automatically, just log silently
-          if (process.env.NODE_ENV === 'development') {
-            console.debug('Real-time listener connection issue (will retry):', error?.code);
-          }
-        } else if (error?.code === 'failed-precondition') {
-          // Missing composite index - show helpful message
-          console.error('Real-time listener: Composite index missing:', error);
-          if (process.env.NODE_ENV === 'development') {
-            console.error('Error details:', error.message);
-          }
-          
-          // Extract index URL from error if available
-          let indexUrl = null;
-          if (error.message) {
-            const urlMatch = error.message.match(/https:\/\/console\.firebase\.google\.com[^\s]+/);
-            if (urlMatch) {
-              indexUrl = urlMatch[0];
-              if (process.env.NODE_ENV === 'development') {
-                console.log('Index creation URL:', indexUrl);
-              }
-            }
-          }
-          
-          toast({
-            title: "Index Required",
-            description: indexUrl 
-              ? "Composite index needed. Check console for creation link. Real-time updates will work after index is created."
-              : "Please create composite index: Collection 'messages', Fields: channel (Ascending) + created_at (Descending). Real-time updates disabled until index is created.",
-            variant: "default",
-            duration: 10000, // Show longer so user can read it
-          });
-          
-          // Note: Messages will still load from cache, but real-time updates won't work until index is created
-        } else if (error?.code === 'permission-denied') {
-          // Permission errors are real problems
-          console.error('Real-time listener permission denied:', error);
-          toast({
-            title: "Permission denied",
-            description: "Unable to receive real-time updates. Please refresh.",
-            variant: "destructive",
-          });
-        } else {
-          // Other errors might be worth logging
-          if (process.env.NODE_ENV === 'development') {
-            console.warn('Real-time listener error:', error?.code || error?.message || error);
-          }
-        }
-        setIsLoading(false);
+    try {
+      // 1) Load history once (newest 25)
+      const { data: historyData, error: historyError } = await supabase
+        .from('messages')
+        .select('*')
+        .eq('channel', channel)
+        .order('created_at', { ascending: false })
+        .limit(25);
+
+      if (historyError) {
+        throw historyError;
       }
-    );
-    (window as any).__bitswhisper_unsub = unsub;
+
+      if (historyData && historyData.length > 0) {
+        const historyItems: ChatMessage[] = historyData.map((msg) => ({
+          id: msg.id,
+          username: msg.username,
+          content: msg.content,
+          created_at: msg.created_at,
+          reported: Boolean(msg.reported),
+          replyToMessageId: msg.reply_to_message_id || undefined,
+          replyToContent: msg.reply_to_content || undefined,
+          replyToUsername: msg.reply_to_username || undefined,
+        }));
+
+        setMessages(historyItems.reverse());
+        setOldestTimestamp(historyData[historyData.length - 1].created_at);
+        setHasMore(historyData.length === 25);
+        
+        // Set liveSinceRef to the newest message timestamp
+        liveSinceRef.current = historyData[0].created_at;
+      } else {
+        setMessages([]);
+        setOldestTimestamp(null);
+        setHasMore(false);
+        liveSinceRef.current = new Date(Date.now() - 1000).toISOString();
+      }
+
+      setIsLoading(false);
+
+      // 2) Set up real-time subscription for new messages
+      // Note: This will fail gracefully if Realtime is not enabled
+      try {
+        const channelSubscription = supabase
+        .channel(`messages:${channel}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'messages',
+            filter: `channel=eq.${channel}`,
+          },
+          (payload) => {
+            const newMsg = payload.new as any;
+            // Only add messages newer than what we loaded
+            if (!liveSinceRef.current || newMsg.created_at > liveSinceRef.current) {
+              const chatMsg: ChatMessage = {
+                id: newMsg.id,
+                username: newMsg.username,
+                content: newMsg.content,
+                created_at: newMsg.created_at,
+                reported: Boolean(newMsg.reported),
+                replyToMessageId: newMsg.reply_to_message_id || undefined,
+                replyToContent: newMsg.reply_to_content || undefined,
+                replyToUsername: newMsg.reply_to_username || undefined,
+              };
+
+              setMessages((prev) => {
+                const prevIds = new Set(prev.map(m => m.id));
+                if (!prevIds.has(chatMsg.id)) {
+                  return [...prev, chatMsg];
+                }
+                return prev;
+              });
+            }
+          }
+        )
+        .subscribe();
+
+        realtimeChannelRef.current = channelSubscription;
+      } catch (realtimeError) {
+        // Realtime subscription failed - app will still work, just without real-time updates
+        realtimeChannelRef.current = null;
+      }
+    } catch (error: any) {
+      console.error('Error loading messages:', error);
+      toast({
+        title: "Failed to load messages",
+        description: error.message || "Please refresh the page.",
+        variant: "destructive",
+      });
+      setIsLoading(false);
+    }
   };
 
   // Called on channel change
   useEffect(() => {
     setMessages([]);
-    setOldestDoc(null);
+    setOldestTimestamp(null);
     setHasMore(true);
-    // Next snapshot for this channel is initial
-    isInitialSnapshotRef.current = true;
-    
-    // Verify Support channel isolation (only in development)
-    if (channel === "support" && process.env.NODE_ENV === "development") {
-      verifySupportChannelIsolation();
-    }
+    liveSinceRef.current = null;
     
     subscribeToMessages();
+    
     return () => {
-      if ((window as any).__bitswhisper_unsub) (window as any).__bitswhisper_unsub();
+      // Cleanup real-time subscription
+      if (realtimeChannelRef.current) {
+        supabase.removeChannel(realtimeChannelRef.current);
+        realtimeChannelRef.current = null;
+      }
     };
     // eslint-disable-next-line
   }, [channel]);
@@ -625,79 +421,40 @@ export default function ChatArea({ channel, username, sessionId }: ChatAreaProps
   const sendMessage = async (content: string) => {
     setIsLoading(true);
     
-    // Get the correct Firestore and Auth instances for this channel
-    const channelDb = getFirestoreForChannel(channel);
-    const channelAuth = getAuthForChannel(channel);
-    
-    // Ensure anonymous auth is ready
-    if (!channelAuth.currentUser) {
-      try {
-        await signInAnonymously(channelAuth);
-      } catch (authError) {
-        console.error('Auth error:', authError);
-        toast({
-          title: "Authentication failed",
-          description: "Please refresh the page and try again.",
-          variant: "destructive",
-        });
-        setIsLoading(false);
-        return;
-      }
-    }
-    
-    if (!channelAuth.currentUser) {
-      toast({
-        title: "Authentication required",
-        description: "Please refresh the page.",
-        variant: "destructive",
-      });
-      setIsLoading(false);
-      return;
-    }
-    
     try {
       const messageData: any = {
         channel,
         username,
         content,
-        created_at: serverTimestamp(),
         reported: false,
         report_count: 0,
       };
 
       // Add reply data if replying to a message
       if (replyToMessage) {
-        messageData.replyToMessageId = replyToMessage.id;
-        messageData.replyToContent = replyToMessage.content;
-        messageData.replyToUsername = replyToMessage.username;
+        messageData.reply_to_message_id = replyToMessage.id;
+        messageData.reply_to_content = replyToMessage.content;
+        messageData.reply_to_username = replyToMessage.username;
       }
 
-      await addDoc(collection(channelDb, 'messages'), messageData);
+      const { error } = await supabase
+        .from('messages')
+        .insert([messageData]);
+      
+      if (error) {
+        throw error;
+      }
       
       // Clear reply state after sending
       setReplyToMessage(null);
       
       // Message sent successfully - real-time listener will pick it up
     } catch (error: any) {
-      // Only log meaningful errors (not network hiccups)
-      if (error?.code !== 'unavailable' && error?.code !== 'deadline-exceeded') {
-        console.error('Error sending message:', error);
-        if (process.env.NODE_ENV === 'development') {
-          console.error('Channel:', channel);
-          console.error('Is location channel:', channel !== 'general' && channel !== 'confessions' && channel !== 'support');
-          console.error('Auth user:', channelAuth.currentUser?.uid);
-          console.error('Error code:', error.code);
-          console.error('Error message:', error.message);
-        }
-      }
+      console.error('Error sending message:', error);
       
       let errorMessage = "Please try again.";
-      if (error.code === 'permission-denied') {
-        errorMessage = "Permission denied. Check security rules and authentication.";
-      } else if (error.code === 'unavailable') {
-        errorMessage = "Connection issue. Please check your internet and try again.";
-      } else if (error.code === 'deadline-exceeded') {
-        errorMessage = "Request timed out. Please try again.";
+      if (error.code === 'PGRST116' || error.message?.includes('permission')) {
+        errorMessage = "Permission denied. Check database policies.";
       } else if (error.message) {
         errorMessage = error.message;
       }
@@ -714,24 +471,41 @@ export default function ChatArea({ channel, username, sessionId }: ChatAreaProps
 
   const reportMessage = async (messageId: string) => {
     try {
-      // Get the correct Firestore instance for this channel
-      const channelDb = getFirestoreForChannel(channel);
-      const messageRef = doc(channelDb, 'messages', messageId);
-      await updateDoc(messageRef, {
-        report_count: increment(1),
-      });
-      // After increment, optimistically set reported=true if >=2
-      // Firestore rule: UI will re-render via onSnapshot, but we can also set it here
-      await updateDoc(messageRef, { reported: true });
+      // First, increment the report count
+      const { data: messageData, error: fetchError } = await supabase
+        .from('messages')
+        .select('report_count')
+        .eq('id', messageId)
+        .single();
+
+      if (fetchError) {
+        throw fetchError;
+      }
+
+      const newReportCount = (messageData?.report_count || 0) + 1;
+      const shouldMarkReported = newReportCount >= 2;
+
+      const { error: updateError } = await supabase
+        .from('messages')
+        .update({
+          report_count: newReportCount,
+          reported: shouldMarkReported,
+        })
+        .eq('id', messageId);
+
+      if (updateError) {
+        throw updateError;
+      }
+
       toast({
         title: "Message reported",
         description: "Thank you for helping keep our community safe.",
       });
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error reporting message:', error);
       toast({
         title: "Failed to report message",
-        description: "Please try again.",
+        description: error.message || "Please try again.",
         variant: "destructive",
       });
     }

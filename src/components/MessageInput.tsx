@@ -45,9 +45,7 @@ function getRateLimitFromStorage(): RateLimitState {
       return data;
     }
   } catch (error) {
-    if (process.env.NODE_ENV === 'development') {
-      console.warn('Failed to load rate limit from storage:', error);
-    }
+    // Silently fail - rate limiting will reset
   }
   return { lastSubmitTime: 0, submissionCount: 0, cooldownUntil: 0 };
 }
@@ -57,9 +55,7 @@ function saveRateLimitToStorage(state: RateLimitState): void {
   try {
     localStorage.setItem(RATE_LIMIT_STORAGE_KEY, JSON.stringify(state));
   } catch (error) {
-    if (process.env.NODE_ENV === 'development') {
-      console.warn('Failed to save rate limit to storage:', error);
-    }
+    // Silently fail - rate limiting may not persist
   }
 }
 

@@ -57,8 +57,7 @@ function setStoredData(key: string, data: { count: number; timestamp: number }):
   try {
     localStorage.setItem(key, JSON.stringify(data));
   } catch (error) {
-    // If localStorage is full, try to clean up old entries
-    console.warn('localStorage full, cleaning up old rate limit entries');
+    // If localStorage is full, try to clean up old entries silently
     const now = Date.now();
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
@@ -214,18 +213,8 @@ export function logModerationEvent(
   reason: string,
   sessionId: string
 ): void {
-  // For development, just log to console
-  if (process.env.NODE_ENV === 'development') {
-    console.log({
-      type: 'moderation_event',
-      timestamp: new Date().toISOString(),
-      channel,
-      // Truncate text to avoid storing full messages
-      text: truncatedText.substring(0, 50) + (truncatedText.length > 50 ? '...' : ''),
-      reason,
-      sessionId: sessionId.substring(0, 8) // Only store partial session ID
-    });
-  }
+  // Silent - rate limiting is handled internally
+  // Removed console.log for cleaner console output
   
   // In production, you would:
   // 1. Write to a database table with TTL (e.g., 7 days)

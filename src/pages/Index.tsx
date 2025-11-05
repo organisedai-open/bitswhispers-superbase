@@ -3,12 +3,7 @@ import ChannelSidebar from "@/components/ChannelSidebar";
 import ChatArea from "@/components/ChatArea";
 import UsernamePrompt from "@/components/UsernamePrompt";
 import { getSessionId } from "@/utils/session";
-// Client-side cleanup removed to prevent excessive reads; use Firestore TTL instead
-import { Menu, X } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { rtdb, auth } from "@/integrations/firebase/client";
-import { ref, runTransaction, serverTimestamp as rtdbServerTimestamp } from "firebase/database";
-import { signInAnonymously } from "firebase/auth";
+import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 
 const Index = () => {
@@ -25,8 +20,6 @@ const Index = () => {
     }
     
     setSessionId(getSessionId());
-    // Do not run client-side cleanup to avoid large read spikes.
-    // Configure Firestore TTL on expire_at for automatic deletions.
     
     // Add event listener for sidebar toggle
     const handleToggleSidebar = () => setSidebarOpen(prev => !prev);
@@ -43,35 +36,30 @@ const Index = () => {
     const normalized = newUsername.trim();
     if (!normalized) return;
     const key = normalized.toLowerCase();
+    
     try {
-      // Wait for anonymous auth to complete (required for secure rules)
-      if (!auth.currentUser) {
-        await signInAnonymously(auth);
-      }
-      const userId = auth.currentUser?.uid;
+      // Get or create a session ID for this user
+      let userId = sessionStorage.getItem('supabase_user_id');
       if (!userId) {
-        toast({
-          title: "Authentication required",
-          description: "Please refresh the page.",
-          variant: "destructive",
-        });
-        return;
+        // Generate a simple session ID
+        userId = `user_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        sessionStorage.setItem('supabase_user_id', userId);
       }
-      const usernameRef = ref(rtdb, `usernames/${key}`);
-      const result = await runTransaction(usernameRef, (current) => {
-        // If not taken or taken by the same user, reserve/update.
-        if (!current || current.userId === userId) {
-          return {
-            username: normalized,
-            userId,
-            reservedAt: rtdbServerTimestamp(),
-          } as any;
-        }
-        // Abort transaction by returning current (no write)
-        return current;
-      }, {applyLocally: false});
 
-      if (!result.committed || (result.snapshot && result.snapshot.val() && result.snapshot.val().userId !== userId)) {
+      // Check if username is available using upsert with conflict handling
+      const { data: existing, error: checkError } = await supabase
+        .from('username_reservations')
+        .select('*')
+        .eq('username_key', key)
+        .single();
+
+      if (checkError && checkError.code !== 'PGRST116') {
+        // PGRST116 is "not found" which is fine
+        throw checkError;
+      }
+
+      // If username exists and is taken by a different user, reject
+      if (existing && existing.user_id !== userId) {
         toast({
           title: "Username unavailable",
           description: "Please choose a different anonymous username.",
@@ -79,12 +67,30 @@ const Index = () => {
         });
         return;
       }
+
+      // Upsert: insert or update if username_key matches or user_id matches
+      const { error: upsertError } = await supabase
+        .from('username_reservations')
+        .upsert({
+          username_key: key,
+          username: normalized,
+          user_id: userId,
+          reserved_at: new Date().toISOString(),
+        }, {
+          onConflict: 'username_key',
+        });
+
+      if (upsertError) {
+        throw upsertError;
+      }
+
       sessionStorage.setItem("anonymous_username", normalized);
       setUsername(normalized);
-    } catch (e) {
+    } catch (e: any) {
+      console.error('Error setting username:', e);
       toast({
         title: "Could not set username",
-        description: "Please try again.",
+        description: e.message || "Please try again.",
         variant: "destructive",
       });
     }

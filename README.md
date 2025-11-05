@@ -24,19 +24,19 @@ A production-ready, anonymous chat platform designed for students of BITS Goa. T
   - Auto-scroll to latest messages
 - **Privacy & Security**:
   - No personal identifiers stored
-  - Anonymous authentication
-  - Firestore security rules
-  - Isolated databases per channel type
+  - Session-based authentication
+  - Row Level Security (RLS) policies
+  - Single unified database for all channels
 
 ---
 
 ## 🛠️ Tech Stack
 - **Frontend:** React 18 + TypeScript + Vite
 - **UI Components:** Radix UI + Tailwind CSS
-- **Database:** Firebase Firestore (multi-project architecture)
-- **Real-time:** Firestore onSnapshot listeners
-- **Authentication:** Firebase Anonymous Auth
-- **Storage:** Firestore with persistent local cache
+- **Database:** Supabase PostgreSQL
+- **Real-time:** Supabase Realtime subscriptions
+- **Authentication:** Session-based (no external auth required)
+- **Storage:** PostgreSQL with Supabase
 
 ---
 
@@ -45,6 +45,26 @@ A production-ready, anonymous chat platform designed for students of BITS Goa. T
 ```bash
 npm install
 ```
+
+## 🔧 Setup
+
+1. **Copy environment variables template:**
+   ```bash
+   cp .env.example .env
+   ```
+
+2. **Fill in your Supabase credentials:**
+   - Go to [Supabase Dashboard](https://app.supabase.com)
+   - Navigate to your project → Settings → API
+   - Copy your Project URL and anon key
+   - Paste them into `.env`
+
+3. **Set up Supabase database:**
+   - Create tables: `messages` and `username_reservations`
+   - Enable Row Level Security (RLS)
+   - Create RLS policies for public access
+   - Enable Realtime for `messages` table
+   - See detailed instructions in the project documentation
 
 ## 🏃 Development
 
@@ -57,5 +77,12 @@ npm run dev
 ```bash
 npm run build
 ```
+
+## 🔒 Security Notes
+
+- **Never commit `.env` file** - it's already in `.gitignore`
+- The `anon` key is safe to expose (designed for client-side use)
+- Database security relies on Row Level Security (RLS) policies
+- Always keep your `service_role` key secret (never use in client code)
 
 ## 📂 Project Structure
